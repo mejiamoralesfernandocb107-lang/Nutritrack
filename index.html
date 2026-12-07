@@ -813,7 +813,11 @@
           <label for="apiKeyInput">Gemini API Key</label>
           <input type="password" id="apiKeyInput" placeholder="AIza..." />
         </div>
-        <button class="btn btn-primary" style="width:100%;" onclick="saveApiKey()">Guardar API Key</button>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <button class="btn btn-primary" onclick="saveApiKey()">Guardar Key</button>
+          <button class="btn btn-secondary" onclick="testApiKey()">🔌 Probar conexión</button>
+        </div>
+        <div id="apiTestResult" class="card-sub" style="margin-top:8px;"></div>
       </div>
 
       <div class="card">
@@ -1222,8 +1226,29 @@
     }
 
     // --- GEMINI AI ANALYSIS (TEXT + PHOTO) ---
+    async function callGeminiModel(model, apiKey, parts, wantJson) {
+      const body = { contents: [{ parts }] };
+      if (wantJson) body.generationConfig = { responseMimeType: 'application/json' };
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data?.error?.message || ('HTTP ' + res.status);
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      const respParts = data?.candidates?.[0]?.content?.parts || [];
+      const textPart = respParts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('\n');
+      if (!textPart) throw new Error('Respuesta vacía de Gemini');
+      return textPart;
+    }
+
     async function analyzeWithGemini(text, photoDataUrl) {
-      const apiKey = getApiKey();
+      const apiKey = getApiKey().trim();
       const parts = [];
       const prompt = `Eres un nutriólogo clínico experto. Analiza la comida descrita y/o mostrada en la imagen.
 Descripción del usuario: "${text || 'Ver imagen adjunta'}"
@@ -1258,20 +1283,21 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown ni texto extra) con
         });
       }
 
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }
-        })
-      });
-
-      if (!res.ok) throw new Error('Error de API Gemini (' + res.status + ')');
-      const data = await res.json();
-      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const models = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash'];
+      let raw, lastErr;
+      for (const m of models) {
+        try {
+          raw = await callGeminiModel(m, apiKey, parts, true);
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (e.status !== 404 && e.status !== 400) throw e;
+        }
+      }
+      if (!raw) throw lastErr || new Error('Sin respuesta de modelos Gemini');
       const cleaned = raw.replace(/```json|```/g, '').trim();
-      return JSON.parse(cleaned);
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      return JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
     }
 
     // --- ANALYZE & ADD FLOW ---
@@ -1304,13 +1330,15 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown ni texto extra) con
             };
             infoText = '✨ Estimado con Gemini Vision';
           } catch (err) {
-            showToast('Falló IA, usando cálculo offline');
+            console.error('Gemini error:', err);
+            showToast('Error IA: ' + (err.message || 'Fallo de red'));
+            infoText = '⚠️ IA falló (' + (err.message || 'error') + ') — cálculo offline';
           }
         }
 
         if (!result) {
           if (currentPhotoBase64 && !text) {
-            showToast('Agrega texto o configura Gemini API Key para analizar fotos');
+            showToast(infoText || 'Agrega texto o revisa tu API Key en Ajustes');
             btn.disabled = false;
             btn.textContent = '✨ Calcular';
             return;
@@ -1325,9 +1353,9 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown ni texto extra) con
             fiber: +est.totals.fiber.toFixed(1),
             micros: est.totals.micros
           };
-          infoText = est.matched.length
+          infoText = infoText || (est.matched.length
             ? 'Alimentos detectados: ' + est.matched.join(', ')
-            : 'Estimación base (puedes ajustar los valores abajo)';
+            : 'Estimación base (puedes ajustar los valores abajo)');
         }
 
         editingMealId = null;
@@ -1612,6 +1640,30 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown ni texto extra) con
       else localStorage.removeItem('nutritrack_gemini_key');
       updateAiBadge();
       showToast(k ? 'API Key guardada' : 'API Key eliminada');
+    }
+
+    async function testApiKey() {
+      const out = document.getElementById('apiTestResult');
+      const k = document.getElementById('apiKeyInput').value.trim() || getApiKey().trim();
+      if (!k) { out.textContent = 'Pega tu API Key primero.'; return; }
+      localStorage.setItem('nutritrack_gemini_key', k);
+      updateAiBadge();
+      out.style.color = 'var(--muted)';
+      out.textContent = 'Probando conexión con Gemini...';
+      try {
+        const r = await callGeminiModel('gemini-3.5-flash-lite', k, [{ text: 'Responde solo: OK' }], false);
+        out.style.color = 'var(--primary)';
+        out.textContent = '✅ Conexión exitosa (3.5-flash-lite): ' + r.slice(0, 40);
+      } catch (e) {
+        try {
+          const r2 = await callGeminiModel('gemini-2.5-flash-lite', k, [{ text: 'Responde solo: OK' }], false);
+          out.style.color = 'var(--primary)';
+          out.textContent = '✅ Conexión exitosa (2.5-flash-lite): ' + r2.slice(0, 40);
+        } catch (e2) {
+          out.style.color = 'var(--rose)';
+          out.textContent = '❌ Error: ' + (e2.message || e.message);
+        }
+      }
     }
 
     function saveGoals() {
